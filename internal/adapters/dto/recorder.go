@@ -7,8 +7,11 @@ import "github.com/brienze1/lyrebird/internal/usecase"
 // never drift (constitution Principle II).
 type RecorderStatsDTO struct {
 	// Queued records are waiting for the store: late, not lost.
-	Queued   int    `json:"queued"`
-	Capacity int    `json:"capacity"`
+	Queued   int `json:"queued"`
+	Capacity int `json:"capacity"`
+	// Bytes is what the queued records hold; MaxBytes bounds it.
+	Bytes    int64  `json:"bytes"`
+	MaxBytes int64  `json:"max_bytes"`
 	Written  uint64 `json:"written"`
 	// Retries counts store writes that failed or timed out and were tried
 	// again — a slow store shows up here, not as lost records.
@@ -23,7 +26,7 @@ type RecorderStatsDTO struct {
 // RecorderStatsToDTO maps the use-case stats onto the wire shape.
 func RecorderStatsToDTO(s usecase.RecorderStats) RecorderStatsDTO {
 	return RecorderStatsDTO{
-		Queued: s.Queued, Capacity: s.Capacity, Written: s.Written,
+		Queued: s.Queued, Capacity: s.Capacity, Bytes: s.Bytes, MaxBytes: s.MaxBytes, Written: s.Written,
 		Retries: s.Retries, Dropped: s.Dropped, Discarded: s.Discarded,
 	}
 }

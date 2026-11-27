@@ -280,3 +280,39 @@ func TestDefaultsApplyToZeroOptions(t *testing.T) {
 		t.Fatalf("capacity %d, want %d", s.Capacity, DefaultCapacity)
 	}
 }
+
+func TestAQueueOutOfBytesDropsAndCountsLikeAFullOne(t *testing.T) {
+	// Arrange: room for many records, but only 100 bytes of them; the
+	// writer is stuck so nothing drains.
+	st := &scriptedStore{hold: make(chan struct{})}
+	opts := fast(8)
+	opts.MaxBytes = 100
+	opts.AttemptTimeout = time.Minute
+	q := startQueue(t, st, opts)
+	big := func(id string) domain.TrafficRecord {
+		r := rec(id)
+		r.Request = make([]byte, 30)
+		r.Response = make([]byte, 30)
+		return r
+	}
+
+	// Act
+	first := q.Enqueue(big("r1"))
+	second := q.Enqueue(big("r2"))
+
+	// Assert
+	if !first || second {
+		t.Fatalf("enqueue = %v, %v; want the second 60-byte record refused at a 100-byte budget", first, second)
+	}
+	if s := q.Stats(); s.Dropped != 1 || s.Bytes != 60 || s.MaxBytes != 100 {
+		t.Fatalf("stats %+v, want 1 dropped, 60 of 100 bytes held", s)
+	}
+	close(st.hold)
+	flush(t, q)
+	if s := q.Stats(); s.Bytes != 0 {
+		t.Fatalf("stats %+v, want the budget released once written", s)
+	}
+	if !q.Enqueue(big("r3")) {
+		t.Fatal("a drained queue refused a record that fits")
+	}
+}

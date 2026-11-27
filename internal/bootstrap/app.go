@@ -191,7 +191,9 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 	// synchronously: a cadence ticks every few milliseconds, and pushing
 	// those ticks through this queue would turn store pressure into the
 	// very drops the queue exists to stop.
-	recorder := trafficqueue.New(st, trafficqueue.Options{Capacity: cfg.RecordQueueSize}, log)
+	recorder := trafficqueue.New(st, trafficqueue.Options{
+		Capacity: cfg.RecordQueueSize, MaxBytes: cfg.RecordQueueBytes,
+	}, log)
 	queueTrafficUC := usecase.NewQueueTraffic(recordTrafficUC, recorder)
 	recorderStatsUC := usecase.NewGetRecorderStats(recorder)
 	listTrafficUC := usecase.NewListTraffic(st)

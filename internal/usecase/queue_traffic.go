@@ -56,6 +56,8 @@ func (uc *QueueTraffic) Execute(_ context.Context, in RecordTrafficInput) (domai
 type RecorderStats struct {
 	Queued    int
 	Capacity  int
+	Bytes     int64
+	MaxBytes  int64
 	Written   uint64
 	Retries   uint64
 	Dropped   uint64

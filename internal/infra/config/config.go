@@ -54,10 +54,15 @@ type Config struct {
 	// record, and only a full queue drops one, counted on
 	// GET /__lyrebird/recorder.
 	RecordQueueSize int
-	DBPath          string
-	SeedDir         string
-	GCInterval      time.Duration
-	UpstreamTimeout time.Duration
+	// RecordQueueBytes bounds the bytes those queued records hold together
+	// (LYREBIRD_RECORD_QUEUE_BYTES, default 268435456 = 256 MiB; 0 means
+	// the default). Each record carries bodies up to BodyCapBytes, so the
+	// record count alone does not bound memory.
+	RecordQueueBytes int64
+	DBPath           string
+	SeedDir          string
+	GCInterval       time.Duration
+	UpstreamTimeout  time.Duration
 	// ScriptTimeout bounds a mock's sandboxed match_src/respond_src script
 	// execution (FR-016) — a misbehaving script is interrupted and treated
 	// as a fail-safe failure, never left to hang.
@@ -126,6 +131,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.RecordQueueSize, err = parseNonNegativeInt("LYREBIRD_RECORD_QUEUE_SIZE", 1024); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecordQueueBytes, err = parsePositiveInt64("LYREBIRD_RECORD_QUEUE_BYTES", 256<<20); err != nil {
 		return Config{}, err
 	}
 	cfg.AllowProxyHosts = parseCSV(os.Getenv("LYREBIRD_ALLOW_PROXY_HOSTS"))

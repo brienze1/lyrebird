@@ -29,6 +29,7 @@ import (
 // Defaults for a zero Options field.
 const (
 	DefaultCapacity       = 1024
+	DefaultMaxBytes       = 256 << 20
 	DefaultAttemptTimeout = 30 * time.Second
 	DefaultRetryFor       = 2 * time.Minute
 	DefaultMinBackoff     = 50 * time.Millisecond
@@ -46,6 +47,10 @@ type Appender interface {
 type Options struct {
 	// Capacity is how many records may wait for the store at once.
 	Capacity int
+	// MaxBytes bounds the request and response bytes those records hold
+	// together. Each record carries bodies up to the body cap, so a count
+	// alone does not bound memory: 1024 records at an 8 MiB cap is 16 GiB.
+	MaxBytes int64
 	// AttemptTimeout bounds one append. It only frees the writer to retry;
 	// a timed-out record is never given up on for that alone.
 	AttemptTimeout time.Duration
@@ -60,6 +65,9 @@ type Options struct {
 func (o Options) withDefaults() Options {
 	if o.Capacity <= 0 {
 		o.Capacity = DefaultCapacity
+	}
+	if o.MaxBytes <= 0 {
+		o.MaxBytes = DefaultMaxBytes
 	}
 	if o.AttemptTimeout <= 0 {
 		o.AttemptTimeout = DefaultAttemptTimeout
@@ -88,6 +96,8 @@ type Queue struct {
 	closed   bool
 	accepted uint64
 	records  chan domain.TrafficRecord
+	// bytes is what the records accepted but not yet processed hold.
+	bytes int64
 
 	processed atomic.Uint64
 	written   atomic.Uint64
@@ -124,17 +134,20 @@ func New(store Appender, opts Options, log *slog.Logger) *Queue {
 }
 
 // Enqueue hands rec to the writer without waiting. It reports false, and
-// counts the drop, when the queue is full or closed.
+// counts the drop, when the queue is closed or full — out of records, or
+// out of bytes.
 func (q *Queue) Enqueue(rec domain.TrafficRecord) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
+	size := recordBytes(rec)
+	if q.closed || q.bytes+size > q.opts.MaxBytes {
 		q.dropped.Add(1)
 		return false
 	}
 	select {
 	case q.records <- rec:
 		q.accepted++
+		q.bytes += size
 		return true
 	default:
 		q.dropped.Add(1)
@@ -169,11 +182,25 @@ func (q *Queue) Stats() usecase.RecorderStats {
 	return usecase.RecorderStats{
 		Queued:    len(q.records),
 		Capacity:  q.opts.Capacity,
+		Bytes:     q.queuedBytes(),
+		MaxBytes:  q.opts.MaxBytes,
 		Written:   q.written.Load(),
 		Retries:   q.retries.Load(),
 		Dropped:   q.dropped.Load(),
 		Discarded: q.discarded.Load(),
 	}
+}
+
+func (q *Queue) queuedBytes() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.bytes
+}
+
+// recordBytes is what a queued record holds in memory: its encoded request
+// and response, bodies included.
+func recordBytes(rec domain.TrafficRecord) int64 {
+	return int64(len(rec.Request) + len(rec.Response))
 }
 
 // Close stops accepting records and drains what is queued. If ctx ends
@@ -201,6 +228,9 @@ func (q *Queue) run() {
 	defer q.cancel()
 	for rec := range q.records {
 		q.write(rec)
+		q.mu.Lock()
+		q.bytes -= recordBytes(rec)
+		q.mu.Unlock()
 		q.processed.Add(1)
 		q.progressMu.Lock()
 		close(q.progress)
