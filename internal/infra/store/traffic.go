@@ -15,6 +15,9 @@ import (
 // AppendTraffic persists one recorded interaction (FR-002). Request/Response
 // are opaque, already-encoded blobs (see usecase.RecordedMessage) — the
 // store only encrypts and stores them, it does not interpret their content.
+// Appending a record whose ID is already stored is a no-op, not an error:
+// the record queue retries an append that timed out, and that append may
+// still have committed.
 func (s *Store) AppendTraffic(ctx context.Context, t domain.TrafficRecord) error {
 	reqBlob, err := s.sealer.Seal(t.Request)
 	if err != nil {
@@ -27,7 +30,8 @@ func (s *Store) AppendTraffic(ctx context.Context, t domain.TrafficRecord) error
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO traffic (id, "partition", "timestamp", method, host, path, status, latency_ms,
 		                      decision, matched_mock_id, request_blob, response_blob)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING`,
 		t.ID, t.Partition, t.Timestamp.UnixMilli(), t.Method, t.Host, t.Path, t.Status, t.LatencyMS,
 		string(t.Decision), t.MatchedMockID, reqBlob, respBlob,
 	)

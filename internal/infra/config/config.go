@@ -46,8 +46,14 @@ type Config struct {
 	TokenTTL                 time.Duration
 	// DataKeyB64 is the raw, still-encoded LYREBIRD_DATA_KEY value, if any.
 	// Decoding into an actual key is internal/infra/crypto's job.
-	DataKeyB64      string
-	BodyCapBytes    int64
+	DataKeyB64   string
+	BodyCapBytes int64
+	// RecordQueueSize bounds how many traffic records may wait for the
+	// store at once (LYREBIRD_RECORD_QUEUE_SIZE, default 1024; 0 means the
+	// default). Recording runs behind the response: a slow store delays a
+	// record, and only a full queue drops one, counted on
+	// GET /__lyrebird/recorder.
+	RecordQueueSize int
 	DBPath          string
 	SeedDir         string
 	GCInterval      time.Duration
@@ -117,6 +123,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.BodyCapBytes, err = parsePositiveInt64("LYREBIRD_BODY_CAP_BYTES", 1<<20); err != nil {
+		return Config{}, err
+	}
+	if cfg.RecordQueueSize, err = parseNonNegativeInt("LYREBIRD_RECORD_QUEUE_SIZE", 1024); err != nil {
 		return Config{}, err
 	}
 	cfg.AllowProxyHosts = parseCSV(os.Getenv("LYREBIRD_ALLOW_PROXY_HOSTS"))

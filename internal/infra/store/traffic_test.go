@@ -377,3 +377,29 @@ func TestPruneCadenceTrafficKeepsOnlyTheNewestTicks(t *testing.T) {
 		t.Errorf("keep=0 deleted a tick (%v); it must delete nothing", err)
 	}
 }
+
+// The record queue retries an append whose attempt timed out, and that
+// attempt may still have committed: the retry must land as a no-op, never
+// as an error that would make the queue retry a stored record forever.
+func TestAppendTrafficTwiceWithTheSameIDStoresItOnce(t *testing.T) {
+	// Arrange
+	st := openTestStore(t)
+	ctx := context.Background()
+	rec := sampleTraffic("t-retry", "default", time.Now())
+
+	// Act
+	first := st.AppendTraffic(ctx, rec)
+	second := st.AppendTraffic(ctx, rec)
+
+	// Assert
+	if first != nil || second != nil {
+		t.Fatalf("AppendTraffic twice = %v, %v; want both nil", first, second)
+	}
+	list, err := st.ListTraffic(ctx, "default", usecase.TrafficFilter{})
+	if err != nil {
+		t.Fatalf("ListTraffic(): %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("stored %d records, want 1", len(list))
+	}
+}

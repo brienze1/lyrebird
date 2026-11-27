@@ -86,6 +86,9 @@ type MetricsOut struct {
 	Buckets []MetricBucketDTO `json:"buckets"`
 }
 
+// RecorderStatsIn is recorder_stats's (empty) input.
+type RecorderStatsIn struct{}
+
 // PromoteTrafficIn is promote_traffic's input.
 type PromoteTrafficIn struct {
 	Space      string `json:"space,omitempty" jsonschema:"space/partition the traffic was recorded in; defaults to the server's default space"`
@@ -194,6 +197,15 @@ func registerTrafficTools(s *sdkmcp.Server, deps Deps) {
 			}
 		}
 		return nil, MetricsOut{Window: in.Window, Total: out.Total, Buckets: buckets}, nil
+	})
+
+	sdkmcp.AddTool(s, &sdkmcp.Tool{
+		Name: "recorder_stats",
+		Description: "Report the traffic recorder's queue: records still waiting for the store (queued — late, " +
+			"not lost), written, store retries, and records lost to a full queue (dropped) or never accepted " +
+			"by the store (discarded). Check it before concluding a request never happened. Example: {}",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ RecorderStatsIn) (*sdkmcp.CallToolResult, dto.RecorderStatsDTO, error) {
+		return nil, dto.RecorderStatsToDTO(deps.RecorderStats.Execute(ctx)), nil
 	})
 
 	sdkmcp.AddTool(s, &sdkmcp.Tool{

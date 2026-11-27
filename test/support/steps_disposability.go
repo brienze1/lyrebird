@@ -47,6 +47,7 @@ type appState struct {
 	mitmCAKeyFile   string
 	authKeys        []string
 	tokenTTL        time.Duration
+	recordQueueSize int
 
 	// logCapture receives every scenario's slog output (instead of
 	// io.Discard) so mitm.feature can assert the CA private key never
@@ -207,6 +208,7 @@ func (s *appState) bootWithDataKey(ctx context.Context, dataKeyB64 string) error
 		MITMCACertFile:   s.mitmCACertFile,
 		MITMCAKeyFile:    s.mitmCAKeyFile,
 		AuthKeys:         s.authKeys,
+		RecordQueueSize:  s.recordQueueSize,
 	}
 
 	s.logCapture = &syncBuffer{}

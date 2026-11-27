@@ -47,4 +47,5 @@ func InitializeScenario(ctx *godog.ScenarioContext) {
 	RegisterGRPCSteps(ctx, s)
 	RegisterGRPCKMSSteps(ctx, s)
 	RegisterStreamSteps(ctx, s)
+	RegisterRecordingSteps(ctx, s)
 }

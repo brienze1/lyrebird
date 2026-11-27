@@ -23,8 +23,9 @@ type upstreamLister interface {
 	Execute(ctx context.Context, partition string) ([]domain.Upstream, error)
 }
 
-// trafficRecorder is the subset of *usecase.RecordTraffic's behavior Handler
-// depends on.
+// trafficRecorder is the Execute shape *usecase.QueueTraffic (wired in
+// production) and *usecase.RecordTraffic share; Handler depends on nothing
+// more.
 type trafficRecorder interface {
 	Execute(ctx context.Context, in usecase.RecordTrafficInput) (domain.TrafficRecord, error)
 }
@@ -497,21 +498,13 @@ func (h *Handler) recordTraffic(
 	reqHeaders map[string][]string, reqBody []byte, reqTrunc bool, reqTotal int64, matchedMockID *string,
 	decision domain.Decision, status int, respHeaders map[string][]string, respBody []byte, respTrunc bool, respTotal int64,
 ) {
-	// Detach from the request context before the store write. Every caller
-	// passes r.Context() and calls this AFTER the response has been written,
-	// so by the time the append runs the request context may already be
-	// canceled (client got its response and disconnected, or the upstream/
-	// data-plane handler returned). The store's writer is a single serialized
-	// SQLite connection, so under load the append queues behind the response
-	// and loses the race against that cancellation — surfacing as
-	// "append traffic: context canceled" and silently dropping the record.
-	// The recorded partition/payload are all passed explicitly, so no
-	// request-scoped values are needed; keep them but drop the cancellation,
-	// and still bound the write so a stuck store can't leak the goroutine.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-
-	_, err := h.record.Execute(ctx, usecase.RecordTrafficInput{
+	// h.record is a usecase.QueueTraffic: it builds the record now and hands
+	// it to the record queue, whose writer stores it later and retries a
+	// slow store. Nothing here waits on the store, so a busy store can no
+	// longer hold the client's response open, and no longer costs the
+	// record. The context is detached anyway: every caller passes
+	// r.Context(), which may already be canceled by the time this runs.
+	_, err := h.record.Execute(context.WithoutCancel(ctx), usecase.RecordTrafficInput{
 		Partition: partition, Method: r.Method, Host: r.Host, Path: r.URL.Path,
 		RequestHeaders: reqHeaders, RequestBody: reqBody, RequestBodyTruncated: reqTrunc, RequestBodyTotalSize: reqTotal,
 		Decision: decision, MatchedMockID: matchedMockID,
@@ -519,10 +512,11 @@ func (h *Handler) recordTraffic(
 		Status: status, LatencyMS: int(h.clock.Now().Sub(start).Milliseconds()),
 	})
 	if err != nil {
-		// Recording must never fail an already-completed HTTP response —
-		// losing traffic-log data is acceptable (constitution Principle
-		// III); corrupting a live response is not.
-		h.log.Warn("proxy: record traffic failed", "err", err)
+		// Recording must never fail an already-completed HTTP response
+		// (constitution Principle III). The only error left is a full
+		// record queue, which the queue has already counted
+		// (GET /__lyrebird/recorder).
+		h.log.Warn("proxy: record traffic dropped", "err", err)
 	}
 }
 
