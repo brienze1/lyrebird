@@ -119,6 +119,8 @@ Every variable is optional; Lyrebird runs with sane defaults if none are set.
 | `LYREBIRD_UPSTREAM_TIMEOUT` | timeout for a proxied call to the real upstream | `10s` |
 | `LYREBIRD_SCRIPT_TIMEOUT` | execution cap for a mock's match/respond JS script | `100ms` |
 | `LYREBIRD_BODY_CAP_BYTES` | max request/response body size recorded to the traffic log | `1048576` (1 MiB) |
+| `LYREBIRD_RECORD_QUEUE_SIZE` | how many HTTP data-plane traffic records may wait for the store at once; recording runs behind the response, a slow store delays a record rather than dropping it, and only a full queue drops one (counted on `GET /__lyrebird/recorder`). One writer drains it, storing whatever is waiting (up to 256 records / 32 MiB) in a single transaction | `1024` |
+| `LYREBIRD_RECORD_QUEUE_BYTES` | bound on the request and response bytes those queued records hold together; a record that would exceed it is dropped and counted like a full queue | `268435456` (256 MiB) |
 | `LYREBIRD_STREAM_CADENCE_TRAFFIC_KEEP` | how many of a stream cadence's own tick records the traffic log keeps per space and endpoint (older ticks are trimmed; every other record keeps `LYREBIRD_TRAFFIC_TTL`); `0` keeps them all | `1000` |
 | `LYREBIRD_ALLOW_PROXY_HOSTS` | comma-separated allow-list of hosts the proxy may forward to | unset — every host allowed |
 | `LYREBIRD_AUTH_KEYS` | comma-separated client keys; **presence enables control-plane auth** | unset — control plane open |

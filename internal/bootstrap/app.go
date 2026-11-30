@@ -36,6 +36,7 @@ import (
 	"github.com/brienze1/lyrebird/internal/infra/mitmca"
 	"github.com/brienze1/lyrebird/internal/infra/seeds"
 	"github.com/brienze1/lyrebird/internal/infra/store"
+	"github.com/brienze1/lyrebird/internal/infra/trafficqueue"
 	"github.com/brienze1/lyrebird/internal/usecase"
 )
 
@@ -78,6 +79,10 @@ type App struct {
 	// works today because it happens to reuse one ctx variable for both
 	// bootstrap.Run and its own shutdown trigger).
 	cancelServerCtx context.CancelFunc
+
+	// recorder is the HTTP data plane's record queue (FR-002): drained after
+	// every server has stopped and before the store closes.
+	recorder *trafficqueue.Queue
 }
 
 // core is every long-lived resource and use-case shared by both HTTP (Run)
@@ -93,6 +98,8 @@ type core struct {
 	setUpstreamUC     *usecase.SetUpstream
 	listUpstreamsUC   *usecase.ListUpstreams
 	recordTrafficUC   *usecase.RecordTraffic
+	queueTrafficUC    *usecase.QueueTraffic
+	recorder          *trafficqueue.Queue
 	listTrafficUC     *usecase.ListTraffic
 	getTrafficUC      *usecase.GetTraffic
 	clearTrafficUC    *usecase.ClearTraffic
@@ -101,6 +108,7 @@ type core struct {
 	mockCRUDUC        *usecase.MockCRUD
 	resetUC           *usecase.Reset
 	metricsUC         *usecase.Metrics
+	recorderStatsUC   *usecase.GetRecorderStats
 	promoteTrafficUC  *usecase.PromoteTraffic
 	createSpaceUC     *usecase.CreateSpace
 	listSpacesUC      *usecase.ListSpaces
@@ -177,9 +185,24 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 	setUpstreamUC := usecase.NewSetUpstream(st)
 	listUpstreamsUC := usecase.NewListUpstreams(st, sd)
 	recordTrafficUC := usecase.NewRecordTraffic(st, clock.System{}, idgen.UUID{})
+	// The HTTP data plane records through a bounded queue drained by one
+	// retrying writer, so a slow store neither holds a response open nor
+	// costs a record. The gRPC and byte-stream planes keep recording
+	// synchronously: a cadence ticks every few milliseconds, and pushing
+	// those ticks through this queue would turn store pressure into the
+	// very drops the queue exists to stop.
+	recorder := trafficqueue.New(st, trafficqueue.Options{
+		Capacity: cfg.RecordQueueSize, MaxBytes: cfg.RecordQueueBytes,
+	}, log)
+	queueTrafficUC := usecase.NewQueueTraffic(recordTrafficUC, recorder)
+	recorderStatsUC := usecase.NewGetRecorderStats(recorder)
 	listTrafficUC := usecase.NewListTraffic(st)
 	getTrafficUC := usecase.NewGetTraffic(st)
-	clearTrafficUC := usecase.NewClearTraffic(st)
+	// Clearing traffic, by itself or as part of a reset, and deleting a
+	// space first wait for the records queued before them — a record served
+	// before a clear must not land after it.
+	clearingTraffic := recorder.GuardTraffic(st)
+	clearTrafficUC := usecase.NewClearTraffic(clearingTraffic)
 
 	// Built before the use cases that consume it, and only when the
 	// byte-stream plane is enabled: a nil registry is what makes every
@@ -206,12 +229,12 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 	endpointsUC := usecase.NewEndpoints(st, sd, connRegistry, clock.System{})
 	emitFrameUC := usecase.NewEmitFrame(endpointsUC, connRegistry)
 	cadencePauseUC := usecase.NewCadencePause(endpointsUC, connRegistry)
-	resetUC := usecase.NewReset(st, st, st, st, connRegistry)
+	resetUC := usecase.NewReset(st, clearingTraffic, st, st, connRegistry)
 	metricsUC := usecase.NewMetrics(st, clock.System{})
 	promoteTrafficUC := usecase.NewPromoteTraffic(st, mockCRUDUC)
 	createSpaceUC := usecase.NewCreateSpace(st, clock.System{})
 	listSpacesUC := usecase.NewListSpaces(st)
-	deleteSpaceUC := usecase.NewDeleteSpace(st)
+	deleteSpaceUC := usecase.NewDeleteSpace(recorder.GuardPartitions(st))
 	exportSeedsUC := usecase.NewExportSeeds(listUpstreamsUC, mockCRUDUC, endpointsUC)
 	importSeedsUC := usecase.NewImportSeeds(setUpstreamUC, mockCRUDUC, endpointsUC)
 
@@ -220,6 +243,8 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 	// registered here rather than left invisible to list_spaces until
 	// something explicitly calls create_space for it.
 	if _, err := createSpaceUC.Execute(ctx, domain.Partition{ID: domain.DefaultPartitionID}); err != nil {
+		drainRecorder(recorder)
+		gcLoop.Stop()
 		_ = st.Close()
 		return nil, fmt.Errorf("bootstrap: register default space: %w", err)
 	}
@@ -233,6 +258,8 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 			mitmCA, err = mitmca.Generate(sealer)
 		}
 		if err != nil {
+			drainRecorder(recorder)
+			gcLoop.Stop()
 			_ = st.Close()
 			return nil, fmt.Errorf("bootstrap: mitm ca: %w", err)
 		}
@@ -257,6 +284,7 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 		GetTraffic:     getTrafficUC,
 		ClearTraffic:   clearTrafficUC,
 		Metrics:        metricsUC,
+		RecorderStats:  recorderStatsUC,
 		PromoteTraffic: promoteTrafficUC,
 		CreateSpace:    createSpaceUC,
 		ListSpaces:     listSpacesUC,
@@ -272,7 +300,8 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 	return &core{
 		sealer: sealer, store: st, seeds: sd, gcLoop: gcLoop,
 		setUpstreamUC: setUpstreamUC, listUpstreamsUC: listUpstreamsUC,
-		recordTrafficUC: recordTrafficUC, listTrafficUC: listTrafficUC, getTrafficUC: getTrafficUC,
+		recordTrafficUC: recordTrafficUC, queueTrafficUC: queueTrafficUC, recorder: recorder,
+		recorderStatsUC: recorderStatsUC, listTrafficUC: listTrafficUC, getTrafficUC: getTrafficUC,
 		clearTrafficUC: clearTrafficUC, matchRequestUC: matchRequestUC, matchTestUC: matchTestUC,
 		mockCRUDUC: mockCRUDUC, resetUC: resetUC, metricsUC: metricsUC, promoteTrafficUC: promoteTrafficUC,
 		createSpaceUC: createSpaceUC, listSpacesUC: listSpacesUC, deleteSpaceUC: deleteSpaceUC,
@@ -284,6 +313,19 @@ func buildCore(ctx context.Context, cfg config.Config, log *slog.Logger) (*core,
 		mcpServer: mcpServer,
 	}, nil
 }
+
+// recorderDrainTimeout bounds how long a failed startup or a stdio exit
+// waits for queued records to reach the store before giving up on them.
+const recorderDrainTimeout = 10 * time.Second
+
+// drainRecorder closes q, writing what it holds within recorderDrainTimeout.
+func drainRecorder(q *trafficqueue.Queue) {
+	ctx, cancel := context.WithTimeout(context.Background(), recorderDrainTimeout)
+	defer cancel()
+	_ = q.Close(ctx)
+}
+
+func (c *core) closeRecorder() { drainRecorder(c.recorder) }
 
 // Run builds the core, then starts the data-plane and control-plane HTTP
 // listeners (Admin REST + the MCP Streamable HTTP handler, both on the
@@ -305,6 +347,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	controlMux.HandleFunc("POST /__lyrebird/upstreams", httpadmin.SetUpstream(c.setUpstreamUC))
 	controlMux.HandleFunc("GET /__lyrebird/traffic", httpadmin.ListTraffic(c.listTrafficUC))
 	controlMux.HandleFunc("GET /__lyrebird/traffic/{id}", httpadmin.GetTraffic(c.getTrafficUC))
+	controlMux.HandleFunc("GET /__lyrebird/recorder", httpadmin.RecorderStats(c.recorderStatsUC))
 	controlMux.HandleFunc("POST /__lyrebird/traffic/{id}/promote", httpadmin.PromoteTraffic(c.promoteTrafficUC))
 	controlMux.HandleFunc("GET /__lyrebird/mocks", httpadmin.ListMocks(c.mockCRUDUC))
 	controlMux.HandleFunc("POST /__lyrebird/mocks", httpadmin.CreateMock(c.mockCRUDUC))
@@ -356,13 +399,13 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	if c.mitmCA != nil {
 		dataHandler = proxy.NewHandler(
 			serverCtx,
-			c.listUpstreamsUC, c.recordTrafficUC, c.matchRequestUC, c.templater, c.scriptEngine, c.store,
+			c.listUpstreamsUC, c.queueTrafficUC, c.matchRequestUC, c.templater, c.scriptEngine, c.store,
 			proxyEngine, cfg.BodyCapBytes, clock.System{}, log, cfg.AllowProxyHosts, c.mitmCA,
 		)
 	} else {
 		dataHandler = proxy.NewHandler(
 			serverCtx,
-			c.listUpstreamsUC, c.recordTrafficUC, c.matchRequestUC, c.templater, c.scriptEngine, c.store,
+			c.listUpstreamsUC, c.queueTrafficUC, c.matchRequestUC, c.templater, c.scriptEngine, c.store,
 			proxyEngine, cfg.BodyCapBytes, clock.System{}, log, cfg.AllowProxyHosts, nil,
 		)
 	}
@@ -370,6 +413,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	dataLn, err := lc.Listen(ctx, "tcp", cfg.DataPlaneAddr)
 	if err != nil {
 		cancelServerCtx()
+		c.closeRecorder()
 		c.gcLoop.Stop()
 		_ = c.store.Close()
 		return nil, fmt.Errorf("bootstrap: listen data plane: %w", err)
@@ -378,6 +422,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 	if err != nil {
 		cancelServerCtx()
 		_ = dataLn.Close()
+		c.closeRecorder()
 		c.gcLoop.Stop()
 		_ = c.store.Close()
 		return nil, fmt.Errorf("bootstrap: listen control plane: %w", err)
@@ -395,6 +440,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 			cancelServerCtx()
 			_ = dataLn.Close()
 			_ = controlLn.Close()
+			c.closeRecorder()
 			c.gcLoop.Stop()
 			_ = c.store.Close()
 			return nil, fmt.Errorf("bootstrap: listen grpc plane: %w", err)
@@ -424,6 +470,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 			if grpcLn != nil {
 				_ = grpcLn.Close()
 			}
+			c.closeRecorder()
 			c.gcLoop.Stop()
 			_ = c.store.Close()
 			return nil, fmt.Errorf("bootstrap: listen stream plane: %w", err)
@@ -517,6 +564,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, error)
 		streamListener:  streamLn,
 		streamServer:    streamSrv,
 		cancelServerCtx: cancelServerCtx,
+		recorder:        c.recorder,
 	}, nil
 }
 
@@ -531,6 +579,7 @@ func RunStdio(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 	defer func() {
+		c.closeRecorder()
 		c.gcLoop.Stop()
 		_ = c.store.Close()
 	}()
@@ -627,5 +676,13 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	wg.Wait()
 
-	return errors.Join(controlErr, dataErr, a.Store.Close())
+	// Every plane has stopped, so nothing enqueues any more: drain what is
+	// queued into the store before closing it, within what is left of the
+	// shutdown budget.
+	var recorderErr error
+	if a.recorder != nil {
+		recorderErr = a.recorder.Close(shCtx)
+	}
+
+	return errors.Join(controlErr, dataErr, recorderErr, a.Store.Close())
 }

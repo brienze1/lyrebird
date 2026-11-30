@@ -46,7 +46,8 @@ contracts/admin-rest.md — the one route explicitly exempt from the auth gate) 
 | `get_traffic` | `{ space?, id }` | Full request + response (decrypted). | FR-002, FR-021 |
 | `inspect_requests` | `{ space?, limit? }` | Recent requests (debug why a mock missed). | FR-021 |
 | `metrics` | `{ space?, window? }` | Counts + latency aggregated by mock/path/status. | FR-021 |
-| `clear_traffic` | `{ space? }` | Ack. | FR-027/28 |
+| `recorder_stats` | `{}` | HTTP data-plane record queue: `queued` (accepted, not yet stored, the batch being written included: late, not lost), `capacity`, `bytes`/`max_bytes`, `written`, `retries`, `dropped` (full queue), `discarded` (never accepted within the retry window, or queued at shutdown). | FR-002 |
+| `clear_traffic` | `{ space? }` | Ack; waits for records queued before it. | FR-027/28 |
 | `promote_traffic` | `{ traffic_id, name?, lifetime? }` | New mock reproducing the recorded response. | FR-012 |
 
 ## Upstreams & partitions

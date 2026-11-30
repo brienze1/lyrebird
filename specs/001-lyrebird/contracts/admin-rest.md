@@ -24,6 +24,7 @@ the token endpoint and health require `Authorization: Bearer` (FR-031).
 | `POST /__lyrebird/reset` | `{ clear_traffic? }` | reset | FR-028 |
 | `GET /__lyrebird/traffic` | filters | list_traffic | FR-021 |
 | `GET /__lyrebird/traffic/{id}` | — | get_traffic | FR-002 |
+| `GET /__lyrebird/recorder` | — → `{ queued, capacity, bytes, max_bytes, written, retries, dropped, discarded }` | recorder_stats | FR-002 |
 | `GET /__lyrebird/metrics` **(PLANNED, NOT YET IMPLEMENTED)** | `?window=` | metrics | FR-021 |
 | `POST /__lyrebird/traffic/{id}/promote` | `{ name?, ttl_seconds? }` | promote_traffic | FR-012 |
 | `GET/POST /__lyrebird/upstreams` | Upstream | list/set_upstream | FR-003 |

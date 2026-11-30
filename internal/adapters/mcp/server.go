@@ -54,6 +54,10 @@ type metricsPort interface {
 	Execute(ctx context.Context, in usecase.MetricsInput) (usecase.MetricsOutput, error)
 }
 
+type recorderStatsPort interface {
+	Execute(ctx context.Context) usecase.RecorderStats
+}
+
 type promoteTrafficPort interface {
 	Execute(ctx context.Context, in usecase.PromoteTrafficInput) (domain.Mock, error)
 }
@@ -113,6 +117,7 @@ type Deps struct {
 	GetTraffic     getTrafficPort
 	ClearTraffic   clearTrafficPort
 	Metrics        metricsPort
+	RecorderStats  recorderStatsPort
 	PromoteTraffic promoteTrafficPort
 	CreateSpace    createSpacePort
 	ListSpaces     listSpacesPort

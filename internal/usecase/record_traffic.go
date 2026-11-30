@@ -46,6 +46,20 @@ type RecordTrafficInput struct {
 
 // Execute encodes and appends the traffic record, returning it as stored.
 func (uc *RecordTraffic) Execute(ctx context.Context, in RecordTrafficInput) (domain.TrafficRecord, error) {
+	rec, err := uc.Build(in)
+	if err != nil {
+		return domain.TrafficRecord{}, err
+	}
+	if err := uc.repo.AppendTraffic(ctx, rec); err != nil {
+		return domain.TrafficRecord{}, fmt.Errorf("usecase: append traffic: %w", err)
+	}
+	return rec, nil
+}
+
+// Build encodes in into the record Execute would store — ID and timestamp
+// fixed now, at the moment the interaction was served — without storing
+// it. QueueTraffic builds on the request path and stores later.
+func (uc *RecordTraffic) Build(in RecordTrafficInput) (domain.TrafficRecord, error) {
 	reqJSON, err := EncodeRecordedMessage(RecordedMessage{
 		Headers: in.RequestHeaders, Body: in.RequestBody,
 		BodyTruncated: in.RequestBodyTruncated, BodyTotalSize: in.RequestBodyTotalSize,
@@ -61,7 +75,7 @@ func (uc *RecordTraffic) Execute(ctx context.Context, in RecordTrafficInput) (do
 		return domain.TrafficRecord{}, fmt.Errorf("usecase: encode response: %w", err)
 	}
 
-	rec := domain.TrafficRecord{
+	return domain.TrafficRecord{
 		ID:            uc.ids.NewID(),
 		Partition:     in.Partition,
 		Timestamp:     uc.clock.Now(),
@@ -74,9 +88,5 @@ func (uc *RecordTraffic) Execute(ctx context.Context, in RecordTrafficInput) (do
 		Response:      respJSON,
 		Status:        in.Status,
 		LatencyMS:     in.LatencyMS,
-	}
-	if err := uc.repo.AppendTraffic(ctx, rec); err != nil {
-		return domain.TrafficRecord{}, fmt.Errorf("usecase: append traffic: %w", err)
-	}
-	return rec, nil
+	}, nil
 }
