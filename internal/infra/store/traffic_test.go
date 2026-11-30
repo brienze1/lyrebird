@@ -403,3 +403,91 @@ func TestAppendTrafficTwiceWithTheSameIDStoresItOnce(t *testing.T) {
 		t.Fatalf("stored %d records, want 1", len(list))
 	}
 }
+
+func trafficCount(t *testing.T, st *Store) int {
+	t.Helper()
+	var n int
+	if err := st.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM traffic`).Scan(&n); err != nil {
+		t.Fatalf("count traffic: %v", err)
+	}
+	return n
+}
+
+func TestAppendTrafficBatchCommitsEveryRecordAtOnce(t *testing.T) {
+	// Arrange
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	batch := []domain.TrafficRecord{
+		sampleTraffic("b1", "default", now),
+		sampleTraffic("b2", "default", now.Add(time.Millisecond)),
+		sampleTraffic("b3", "other", now.Add(2*time.Millisecond)),
+	}
+
+	// Act
+	if err := st.AppendTrafficBatch(ctx, batch); err != nil {
+		t.Fatalf("AppendTrafficBatch(): %v", err)
+	}
+
+	// Assert: every record is stored and reads back decrypted.
+	if n := trafficCount(t, st); n != 3 {
+		t.Fatalf("traffic rows = %d, want 3", n)
+	}
+	for _, r := range batch {
+		got, err := st.GetTraffic(ctx, r.Partition, r.ID)
+		if err != nil || string(got.Request) != string(r.Request) {
+			t.Fatalf("GetTraffic(%s) = %+v, %v; want it stored", r.ID, got, err)
+		}
+	}
+}
+
+func TestAppendTrafficBatchStoresNothingWhenOneRecordFails(t *testing.T) {
+	// Arrange: the database refuses one record of the batch, the way a
+	// failing write mid-transaction would.
+	st := openTestStore(t)
+	ctx := context.Background()
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TRIGGER refuse_poison BEFORE INSERT ON traffic
+		WHEN NEW.id = 'poison' BEGIN SELECT RAISE(ABORT, 'poison record'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	now := time.Now()
+	batch := []domain.TrafficRecord{
+		sampleTraffic("ok1", "default", now),
+		sampleTraffic("poison", "default", now),
+		sampleTraffic("ok2", "default", now),
+	}
+
+	// Act
+	err := st.AppendTrafficBatch(ctx, batch)
+
+	// Assert: the whole batch rolled back.
+	if err == nil {
+		t.Fatal("AppendTrafficBatch() = nil, want the refused record's error")
+	}
+	if n := trafficCount(t, st); n != 0 {
+		t.Fatalf("traffic rows = %d after a failed batch, want 0 (all or nothing)", n)
+	}
+}
+
+func TestAppendTrafficBatchRetriedAfterItCommittedAddsNoDuplicates(t *testing.T) {
+	// Arrange: a batch that did commit, though its caller saw a timeout.
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	batch := []domain.TrafficRecord{sampleTraffic("d1", "default", now), sampleTraffic("d2", "default", now)}
+	if err := st.AppendTrafficBatch(ctx, batch); err != nil {
+		t.Fatalf("first AppendTrafficBatch(): %v", err)
+	}
+
+	// Act: the retry carries the same records, plus one that is new.
+	retry := append(append([]domain.TrafficRecord(nil), batch...), sampleTraffic("d3", "default", now))
+	if err := st.AppendTrafficBatch(ctx, retry); err != nil {
+		t.Fatalf("retried AppendTrafficBatch(): %v", err)
+	}
+
+	// Assert
+	if n := trafficCount(t, st); n != 3 {
+		t.Fatalf("traffic rows = %d, want 3 (d1, d2 once each, plus d3)", n)
+	}
+}

@@ -51,8 +51,9 @@ func (uc *QueueTraffic) Execute(_ context.Context, in RecordTrafficInput) (domai
 // RecorderStats is the record queue's state: how deep it is now, and what
 // it has done since start. Dropped counts records refused by a full queue;
 // Discarded counts records the store never accepted within the retry
-// window, or that were still queued at shutdown. Queued > 0 means records
-// are late, not lost.
+// window, or that were still queued at shutdown. Queued counts every record
+// accepted and not yet stored, the batch being written included; Queued > 0
+// means records are late, not lost.
 type RecorderStats struct {
 	Queued    int
 	Capacity  int

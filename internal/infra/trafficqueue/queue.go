@@ -13,6 +13,11 @@
 // record, and both are counted: a full queue (Dropped) and a record that
 // still has not landed after Options.RetryFor, or is abandoned at shutdown
 // (Discarded). One writer keeps records in the order they were served.
+//
+// The writer takes everything waiting, up to Options.BatchRecords records
+// and Options.BatchBytes bytes, and writes it in one store transaction. A
+// store that pays per commit (fsync, or a turn on a shared connection)
+// then pays once per batch, not once per record.
 package trafficqueue
 
 import (
@@ -34,13 +39,20 @@ const (
 	DefaultRetryFor       = 2 * time.Minute
 	DefaultMinBackoff     = 50 * time.Millisecond
 	DefaultMaxBackoff     = 2 * time.Second
+	DefaultBatchRecords   = 256
+	DefaultBatchBytes     = 32 << 20
 )
 
 // Appender is the store write the queue drains into. Appending the same
 // record twice must be harmless: an attempt that timed out may still have
 // committed, and the retry carries the same record ID.
+//
+// AppendTrafficBatch writes every record or none of them, in one
+// transaction. AppendTraffic writes one; the queue falls back to it to find
+// the record a batch keeps failing on, so that record alone is discarded.
 type Appender interface {
 	AppendTraffic(ctx context.Context, t domain.TrafficRecord) error
+	AppendTrafficBatch(ctx context.Context, ts []domain.TrafficRecord) error
 }
 
 // Options tunes a Queue. Zero fields take the defaults above.
@@ -60,6 +72,10 @@ type Options struct {
 	RetryFor time.Duration
 	// MinBackoff and MaxBackoff bound the exponential wait between attempts.
 	MinBackoff, MaxBackoff time.Duration
+	// BatchRecords and BatchBytes bound one store transaction. A record
+	// larger than BatchBytes is written in a batch of its own.
+	BatchRecords int
+	BatchBytes   int64
 }
 
 func (o Options) withDefaults() Options {
@@ -81,6 +97,12 @@ func (o Options) withDefaults() Options {
 	if o.MaxBackoff < o.MinBackoff {
 		o.MaxBackoff = max(DefaultMaxBackoff, o.MinBackoff)
 	}
+	if o.BatchRecords <= 0 {
+		o.BatchRecords = DefaultBatchRecords
+	}
+	if o.BatchBytes <= 0 {
+		o.BatchBytes = DefaultBatchBytes
+	}
 	return o
 }
 
@@ -96,7 +118,8 @@ type Queue struct {
 	closed   bool
 	accepted uint64
 	records  chan domain.TrafficRecord
-	// bytes is what the records accepted but not yet processed hold.
+	// bytes is what the records accepted but not yet processed hold, the
+	// batch the writer is on included.
 	bytes int64
 
 	processed atomic.Uint64
@@ -177,12 +200,17 @@ func (q *Queue) Flush(ctx context.Context) error {
 	}
 }
 
-// Stats reports the queue's depth and lifetime counters.
+// Stats reports the queue's depth and lifetime counters. Queued is every
+// record accepted and not yet written or discarded — the batch the writer
+// holds included, so it can exceed Capacity by up to one batch. A record
+// the writer has taken but not committed is still late, and a reader
+// waiting for Queued == 0 must wait for it too.
 func (q *Queue) Stats() usecase.RecorderStats {
+	queued, bytes := q.pending()
 	return usecase.RecorderStats{
-		Queued:    len(q.records),
+		Queued:    queued,
 		Capacity:  q.opts.Capacity,
-		Bytes:     q.queuedBytes(),
+		Bytes:     bytes,
 		MaxBytes:  q.opts.MaxBytes,
 		Written:   q.written.Load(),
 		Retries:   q.retries.Load(),
@@ -191,10 +219,10 @@ func (q *Queue) Stats() usecase.RecorderStats {
 	}
 }
 
-func (q *Queue) queuedBytes() int64 {
+func (q *Queue) pending() (int, int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.bytes
+	return int(q.accepted - q.processed.Load()), q.bytes
 }
 
 // recordBytes is what a queued record holds in memory: its encoded request
@@ -226,12 +254,22 @@ func (q *Queue) Close(ctx context.Context) error {
 func (q *Queue) run() {
 	defer close(q.done)
 	defer q.cancel()
-	for rec := range q.records {
-		q.write(rec)
+	for {
+		batch, ok := q.nextBatch()
+		if !ok {
+			return
+		}
+		q.writeBatch(batch)
+		var size int64
+		for _, rec := range batch {
+			size += recordBytes(rec)
+		}
+		// processed and bytes move together under mu, so Stats never shows a
+		// record as both written and still queued.
 		q.mu.Lock()
-		q.bytes -= recordBytes(rec)
+		q.bytes -= size
+		q.processed.Add(uint64(len(batch)))
 		q.mu.Unlock()
-		q.processed.Add(1)
 		q.progressMu.Lock()
 		close(q.progress)
 		q.progress = make(chan struct{})
@@ -239,39 +277,96 @@ func (q *Queue) run() {
 	}
 }
 
-// write appends rec, retrying until it lands, RetryFor runs out, or the
-// queue is shut down.
-func (q *Queue) write(rec domain.TrafficRecord) {
+// nextBatch waits for one record, then takes whatever else is already
+// waiting, up to the batch bounds. It reports false once the queue is closed
+// and empty.
+func (q *Queue) nextBatch() ([]domain.TrafficRecord, bool) {
+	first, ok := <-q.records
+	if !ok {
+		return nil, false
+	}
+	batch := []domain.TrafficRecord{first}
+	size := recordBytes(first)
+	for len(batch) < q.opts.BatchRecords {
+		select {
+		case rec, ok := <-q.records:
+			if !ok {
+				return batch, true
+			}
+			batch = append(batch, rec)
+			size += recordBytes(rec)
+			if size >= q.opts.BatchBytes {
+				return batch, true
+			}
+		default:
+			return batch, true
+		}
+	}
+	return batch, true
+}
+
+// writeBatch appends batch in one transaction, retrying until it lands,
+// RetryFor runs out, or the queue is shut down. A batch that still fails at
+// the end of its window is written one record at a time, each tried once,
+// so a record the store will never take is discarded alone rather than
+// taking its whole batch with it.
+func (q *Queue) writeBatch(batch []domain.TrafficRecord) {
+	err := q.retry(func(ctx context.Context) error {
+		if len(batch) == 1 {
+			return q.store.AppendTraffic(ctx, batch[0])
+		}
+		return q.store.AppendTrafficBatch(ctx, batch)
+	})
+	switch {
+	case err == nil:
+		q.written.Add(uint64(len(batch)))
+	case q.ctx.Err() != nil:
+		q.discard(batch, "record traffic abandoned at shutdown", err)
+	case len(batch) == 1:
+		q.discard(batch, "record traffic discarded after retrying", err)
+	default:
+		q.log.Warn("record traffic batch kept failing, writing its records one by one",
+			"records", len(batch), "err", err)
+		for _, rec := range batch {
+			attempt, cancel := context.WithTimeout(q.ctx, q.opts.AttemptTimeout)
+			err := q.store.AppendTraffic(attempt, rec)
+			cancel()
+			if err != nil {
+				q.discard([]domain.TrafficRecord{rec}, "record traffic discarded after retrying", err)
+				continue
+			}
+			q.written.Add(1)
+		}
+	}
+}
+
+// retry runs attempt until it succeeds, RetryFor runs out, or the queue is
+// shut down, backing off exponentially between attempts. It returns the
+// last error.
+func (q *Queue) retry(attempt func(context.Context) error) error {
 	giveUp := time.Now().Add(q.opts.RetryFor)
 	backoff := q.opts.MinBackoff
 	for {
-		attempt, cancel := context.WithTimeout(q.ctx, q.opts.AttemptTimeout)
-		err := q.store.AppendTraffic(attempt, rec)
+		ctx, cancel := context.WithTimeout(q.ctx, q.opts.AttemptTimeout)
+		err := attempt(ctx)
 		cancel()
-		if err == nil {
-			q.written.Add(1)
-			return
-		}
-		if q.ctx.Err() != nil {
-			q.discarded.Add(1)
-			q.log.Error("record traffic abandoned at shutdown", "id", rec.ID, "path", rec.Path, "err", err)
-			return
-		}
-		if time.Now().Add(backoff).After(giveUp) {
-			q.discarded.Add(1)
-			q.log.Error("record traffic discarded after retrying", "id", rec.ID, "path", rec.Path,
-				"retried_for", q.opts.RetryFor, "err", err)
-			return
+		if err == nil || q.ctx.Err() != nil || time.Now().Add(backoff).After(giveUp) {
+			return err
 		}
 		q.retries.Add(1)
-		q.log.Warn("record traffic retrying", "id", rec.ID, "path", rec.Path, "backoff", backoff, "err", err)
+		q.log.Warn("record traffic retrying", "backoff", backoff, "err", err)
 		select {
 		case <-time.After(backoff):
 		case <-q.ctx.Done():
-			q.discarded.Add(1)
-			q.log.Error("record traffic abandoned at shutdown", "id", rec.ID, "path", rec.Path, "err", err)
-			return
+			return err
 		}
 		backoff = min(2*backoff, q.opts.MaxBackoff)
+	}
+}
+
+func (q *Queue) discard(recs []domain.TrafficRecord, msg string, err error) {
+	q.discarded.Add(uint64(len(recs)))
+	for _, rec := range recs {
+		q.log.Error(msg, "id", rec.ID, "path", rec.Path, "retried_for", q.opts.RetryFor, "err", err)
 	}
 }

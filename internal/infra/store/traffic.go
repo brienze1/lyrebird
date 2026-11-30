@@ -19,24 +19,58 @@ import (
 // the record queue retries an append that timed out, and that append may
 // still have committed.
 func (s *Store) AppendTraffic(ctx context.Context, t domain.TrafficRecord) error {
-	reqBlob, err := s.sealer.Seal(t.Request)
-	if err != nil {
-		return fmt.Errorf("store: seal traffic request: %w", err)
+	return s.AppendTrafficBatch(ctx, []domain.TrafficRecord{t})
+}
+
+const insertTrafficSQL = `
+	INSERT INTO traffic (id, "partition", "timestamp", method, host, path, status, latency_ms,
+	                      decision, matched_mock_id, request_blob, response_blob)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO NOTHING`
+
+// AppendTrafficBatch writes every record in ts in one transaction: all of
+// them or none. Sealing happens before the transaction opens, so the single
+// writer connection is held for the inserts alone. A record whose id is
+// already stored is skipped (ON CONFLICT DO NOTHING), which makes retrying a
+// batch whose earlier attempt did commit harmless.
+func (s *Store) AppendTrafficBatch(ctx context.Context, ts []domain.TrafficRecord) error {
+	if len(ts) == 0 {
+		return nil
 	}
-	respBlob, err := s.sealer.Seal(t.Response)
-	if err != nil {
-		return fmt.Errorf("store: seal traffic response: %w", err)
+	type sealed struct{ req, resp []byte }
+	blobs := make([]sealed, len(ts))
+	for i, t := range ts {
+		req, err := s.sealer.Seal(t.Request)
+		if err != nil {
+			return fmt.Errorf("store: seal traffic request: %w", err)
+		}
+		resp, err := s.sealer.Seal(t.Response)
+		if err != nil {
+			return fmt.Errorf("store: seal traffic response: %w", err)
+		}
+		blobs[i] = sealed{req, resp}
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO traffic (id, "partition", "timestamp", method, host, path, status, latency_ms,
-		                      decision, matched_mock_id, request_blob, response_blob)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO NOTHING`,
-		t.ID, t.Partition, t.Timestamp.UnixMilli(), t.Method, t.Host, t.Path, t.Status, t.LatencyMS,
-		string(t.Decision), t.MatchedMockID, reqBlob, respBlob,
-	)
+
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: append traffic: %w", err)
+		return fmt.Errorf("store: append traffic: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, insertTrafficSQL)
+	if err != nil {
+		return fmt.Errorf("store: append traffic: prepare: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for i, t := range ts {
+		if _, err := stmt.ExecContext(ctx,
+			t.ID, t.Partition, t.Timestamp.UnixMilli(), t.Method, t.Host, t.Path, t.Status, t.LatencyMS,
+			string(t.Decision), t.MatchedMockID, blobs[i].req, blobs[i].resp,
+		); err != nil {
+			return fmt.Errorf("store: append traffic: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: append traffic: commit: %w", err)
 	}
 	return nil
 }

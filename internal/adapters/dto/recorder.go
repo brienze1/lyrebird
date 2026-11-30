@@ -6,7 +6,8 @@ import "github.com/brienze1/lyrebird/internal/usecase"
 // GET /__lyrebird/recorder and the recorder_stats MCP tool so the two can
 // never drift (constitution Principle II).
 type RecorderStatsDTO struct {
-	// Queued records are waiting for the store: late, not lost.
+	// Queued records are accepted and not yet stored — waiting, or in the
+	// batch being written: late, not lost. It can exceed Capacity by one batch.
 	Queued   int `json:"queued"`
 	Capacity int `json:"capacity"`
 	// Bytes is what the queued records hold; MaxBytes bounds it.

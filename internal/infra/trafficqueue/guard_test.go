@@ -42,6 +42,20 @@ func (c *clearLog) AppendTraffic(ctx context.Context, t domain.TrafficRecord) er
 	return nil
 }
 
+func (c *clearLog) AppendTrafficBatch(ctx context.Context, ts []domain.TrafficRecord) error {
+	if c.hold != nil {
+		select {
+		case <-c.hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for _, t := range ts {
+		c.add("append " + t.ID)
+	}
+	return nil
+}
+
 func (c *clearLog) GetTraffic(context.Context, string, string) (domain.TrafficRecord, error) {
 	return domain.TrafficRecord{}, domain.ErrNotFound
 }

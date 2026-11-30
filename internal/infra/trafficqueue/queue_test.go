@@ -12,26 +12,36 @@ import (
 	"github.com/brienze1/lyrebird/internal/domain"
 )
 
-// scriptedStore is an Appender whose every call can be held or failed.
+// scriptedStore is an Appender whose every call can be held or failed. A
+// batch is one call: it fails or lands as a whole, like a transaction.
 type scriptedStore struct {
 	mu      sync.Mutex
 	written []string
 	calls   int
+	// batches is the size of every call that landed, in order.
+	batches []int
 	// hold, when set, blocks each call until it closes or the call's own
 	// context ends — a store whose writer is busy elsewhere.
 	hold chan struct{}
 	// failFirst fails this many calls before any succeeds.
 	failFirst int
-	// failAlways fails every call for this record id.
+	// failAlways fails every call that carries this record id.
 	failAlways string
 	// entered is signalled on every call, before it blocks.
 	entered chan struct{}
 }
 
 func (s *scriptedStore) AppendTraffic(ctx context.Context, t domain.TrafficRecord) error {
+	return s.AppendTrafficBatch(ctx, []domain.TrafficRecord{t})
+}
+
+func (s *scriptedStore) AppendTrafficBatch(ctx context.Context, ts []domain.TrafficRecord) error {
 	s.mu.Lock()
 	s.calls++
-	fail := s.calls <= s.failFirst || t.ID == s.failAlways
+	fail := s.calls <= s.failFirst
+	for _, t := range ts {
+		fail = fail || t.ID == s.failAlways
+	}
 	hold := s.hold
 	s.mu.Unlock()
 	if s.entered != nil {
@@ -52,8 +62,17 @@ func (s *scriptedStore) AppendTraffic(ctx context.Context, t domain.TrafficRecor
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.written = append(s.written, t.ID)
+	for _, t := range ts {
+		s.written = append(s.written, t.ID)
+	}
+	s.batches = append(s.batches, len(ts))
 	return nil
+}
+
+func (s *scriptedStore) landed() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int(nil), s.batches...)
 }
 
 func (s *scriptedStore) ids() []string {
@@ -169,8 +188,10 @@ func TestAFullQueueDropsAndCountsEveryDrop(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("accepted %d of 3 with room for 1", accepted)
 	}
-	if s := q.Stats(); s.Dropped != 2 || s.Queued != 1 || s.Capacity != 1 {
-		t.Fatalf("stats %+v, want 2 dropped, 1 queued of 1", s)
+	// Queued counts the record the writer holds as well as the one waiting:
+	// neither is stored yet.
+	if s := q.Stats(); s.Dropped != 2 || s.Queued != 2 || s.Capacity != 1 {
+		t.Fatalf("stats %+v, want 2 dropped, 2 queued (1 in the writer, 1 waiting) with capacity 1", s)
 	}
 	close(st.hold)
 	flush(t, q)
@@ -314,5 +335,139 @@ func TestAQueueOutOfBytesDropsAndCountsLikeAFullOne(t *testing.T) {
 	}
 	if !q.Enqueue(big("r3")) {
 		t.Fatal("a drained queue refused a record that fits")
+	}
+}
+
+func TestRecordsWaitingBehindABusyStoreLandInOneBatchInOrder(t *testing.T) {
+	// Arrange: the writer is stuck on r0 while r1..r5 queue up behind it.
+	st := &scriptedStore{hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	opts := fast(16)
+	opts.AttemptTimeout = time.Minute
+	q := startQueue(t, st, opts)
+	q.Enqueue(rec("r0"))
+	<-st.entered
+	for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
+		q.Enqueue(rec(id))
+	}
+
+	// Act
+	close(st.hold)
+	flush(t, q)
+
+	// Assert: r0 alone, then everything that waited, in one commit, in order.
+	if got := st.landed(); len(got) != 2 || got[0] != 1 || got[1] != 5 {
+		t.Fatalf("batches %v, want [1 5]", got)
+	}
+	if got := st.ids(); len(got) != 6 || got[1] != "r1" || got[5] != "r5" {
+		t.Fatalf("written %v, want r0..r5 in order", got)
+	}
+	if s := q.Stats(); s.Written != 6 || s.Queued != 0 || s.Bytes != 0 {
+		t.Fatalf("stats %+v, want 6 written, nothing queued", s)
+	}
+}
+
+func TestABatchIsBoundedByRecordsAndBytes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts func(*Options)
+		want []int
+	}{
+		"records": {func(o *Options) { o.BatchRecords = 2 }, []int{1, 2, 2, 1}},
+		"bytes":   {func(o *Options) { o.BatchBytes = 60 }, []int{1, 2, 2, 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Arrange: 30-byte records, the writer stuck on the first.
+			st := &scriptedStore{hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+			opts := fast(16)
+			opts.AttemptTimeout = time.Minute
+			tc.opts(&opts)
+			q := startQueue(t, st, opts)
+			sized := func(id string) domain.TrafficRecord {
+				r := rec(id)
+				r.Request = make([]byte, 30)
+				return r
+			}
+			q.Enqueue(sized("r0"))
+			<-st.entered
+			for _, id := range []string{"r1", "r2", "r3", "r4", "r5"} {
+				q.Enqueue(sized(id))
+			}
+
+			// Act
+			close(st.hold)
+			flush(t, q)
+
+			// Assert
+			got := st.landed()
+			if len(got) != len(tc.want) {
+				t.Fatalf("batches %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("batches %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestABatchTheWriterHoldsStillCountsAsQueued(t *testing.T) {
+	// Arrange: r1..r3 wait behind r0, then the writer takes them as one
+	// batch and is stuck on it. The channel is empty; nothing is stored.
+	st := &scriptedStore{hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	opts := fast(16)
+	opts.AttemptTimeout = time.Minute
+	q := startQueue(t, st, opts)
+	q.Enqueue(rec("r0"))
+	<-st.entered
+	for _, id := range []string{"r1", "r2", "r3"} {
+		q.Enqueue(rec(id))
+	}
+	hold2 := make(chan struct{})
+	st.mu.Lock()
+	first := st.hold
+	st.hold = hold2
+	st.mu.Unlock()
+	close(first)
+	<-st.entered // the writer is now inside the r1..r3 batch
+
+	// Act
+	s := q.Stats()
+
+	// Assert: a reader waiting for queued == 0 must still wait.
+	if s.Queued != 3 {
+		t.Fatalf("stats %+v, want the 3 records of the uncommitted batch still queued", s)
+	}
+	close(hold2)
+	flush(t, q)
+	if s := q.Stats(); s.Queued != 0 || s.Written != 4 {
+		t.Fatalf("stats %+v, want 4 written, nothing queued", s)
+	}
+}
+
+func TestARecordThatSinksItsBatchIsDiscardedAloneAndTheRestLand(t *testing.T) {
+	// Arrange: g1, bad, g2 wait behind r0 and are written as one batch,
+	// which the store refuses for as long as bad is in it.
+	st := &scriptedStore{hold: make(chan struct{}), entered: make(chan struct{}, 1), failAlways: "bad"}
+	opts := fast(16)
+	opts.RetryFor = 30 * time.Millisecond
+	opts.AttemptTimeout = time.Minute
+	q := startQueue(t, st, opts)
+	q.Enqueue(rec("r0"))
+	<-st.entered
+	for _, id := range []string{"g1", "bad", "g2"} {
+		q.Enqueue(rec(id))
+	}
+
+	// Act
+	close(st.hold)
+	flush(t, q)
+
+	// Assert
+	got := st.ids()
+	if len(got) != 3 || got[0] != "r0" || got[1] != "g1" || got[2] != "g2" {
+		t.Fatalf("written %v, want [r0 g1 g2]", got)
+	}
+	if s := q.Stats(); s.Discarded != 1 || s.Written != 3 || s.Queued != 0 {
+		t.Fatalf("stats %+v, want 3 written, bad alone discarded", s)
 	}
 }
